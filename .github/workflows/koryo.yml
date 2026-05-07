@@ -1,0 +1,173 @@
+name: Koryo TV Compilation 24/7
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */5 * * *'    # Restart every 5 hours (before 6h GitHub limit)
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 290      # 4h 50m — safe under 6h limit
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg python3-pip
+          pip3 install requests --break-system-packages
+
+      - name: Stream Koryo TV compilation
+        env:
+          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_UPLOAD_KEY }}
+          LOOP_FOREVER: "true"
+          SHUFFLE: "true"
+          VIDEO_QUALITY: "720p"
+          BITRATE: "4000k"
+          RESTART_DELAY: "5"
+          LOG_FILE: ""
+        run: |
+          DEADLINE=$(( $(date +%s) + 290*60 - 60 ))
+          PROGRESS_FILE="koryo_progress.txt"
+          VIDEOS_FILE="koryo_videos.json"
+
+          # Load progress
+          if [ -f "$PROGRESS_FILE" ]; then
+            START_INDEX=$(cat "$PROGRESS_FILE")
+            echo "Resuming from video $START_INDEX"
+          else
+            START_INDEX=0
+            echo "Starting fresh"
+          fi
+
+          save_progress() {
+            echo "$1" > "$PROGRESS_FILE"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "$PROGRESS_FILE"
+            git diff --cached --quiet || git commit -m "koryo: progress at video $1"
+            git push || true
+          }
+
+          # Read all video URLs from koryo_videos.json
+          TOTAL=$(python3 -c "import json; v=json.load(open('$VIDEOS_FILE')); print(len(v))")
+          echo "Total videos: $TOTAL"
+
+          INDEX=$START_INDEX
+          TICKER="This is not an official Korean Central Television (KCTV) broadcast.   Unofficial compilation of Korean cultural content from Koryo TV VOD.   |   이것은 조선중앙텔레비죤(KCTV)의 공식 방송이 아닙니다."
+
+          while true; do
+
+            NOW=$(date +%s)
+            if [ $NOW -ge $DEADLINE ]; then
+              echo "======================================"
+              echo " Job deadline — saving progress at video $INDEX"
+              echo " Cron will resume automatically"
+              echo "======================================"
+              save_progress $INDEX
+              exit 0
+            fi
+
+            # Get video URL and title from JSON
+            VIDEO_URL=$(python3 -c "
+import json, sys
+v = json.load(open('$VIDEOS_FILE'))
+idx = $INDEX % len(v)
+print(v[idx]['mp4_url'])
+")
+            VIDEO_TITLE=$(python3 -c "
+import json
+v = json.load(open('$VIDEOS_FILE'))
+idx = $INDEX % len(v)
+print(v[idx]['title'][:50])
+")
+
+            REMAINING=$(( DEADLINE - $(date +%s) ))
+            echo "======================================"
+            echo " Video $((INDEX + 1)) of $TOTAL"
+            echo " $VIDEO_TITLE"
+            echo " $(date '+%Y-%m-%d %H:%M:%S')"
+            echo " Deadline in $(( REMAINING / 60 ))m"
+            echo "======================================"
+
+            # Download video first to avoid buffering
+            TMPFILE="/tmp/koryo_video.mp4"
+            echo " Downloading..."
+            curl -L --retry 5 --retry-delay 5 --silent --show-error \
+              --speed-limit 1000 --speed-time 30 \
+              -o "$TMPFILE" "$VIDEO_URL"
+
+            if [ ! -f "$TMPFILE" ] || [ ! -s "$TMPFILE" ]; then
+              echo " Download failed — skipping to next video"
+              rm -f "$TMPFILE"
+              INDEX=$(( (INDEX + 1) % TOTAL ))
+              save_progress $INDEX
+              sleep 3
+              continue
+            fi
+
+            echo " Download complete ($(du -h $TMPFILE | cut -f1)) — streaming..."
+
+            timeout $REMAINING ffmpeg \
+              -re \
+              -i "$TMPFILE" \
+              -vf "drawbox=x=0:y=ih-60:w=iw:h=60:color=black@0.75:t=fill,drawtext=text='${TICKER}':fontcolor=white:fontsize=22:x=w-mod(t*150\,w+tw):y=h-42:shadowcolor=black:shadowx=2:shadowy=2" \
+              -c:v libx264 \
+              -preset veryfast \
+              -tune zerolatency \
+              -profile:v baseline \
+              -level 4.0 \
+              -b:v 4000k \
+              -minrate 4000k \
+              -maxrate 4500k \
+              -bufsize 8000k \
+              -g 60 \
+              -keyint_min 60 \
+              -sc_threshold 0 \
+              -fps_mode cfr \
+              -r 30 \
+              -pix_fmt yuv420p \
+              -c:a aac \
+              -b:a 192k \
+              -ar 44100 \
+              -ac 2 \
+              -af "aresample=async=1:min_comp=0.001:max_soft_comp=0.9" \
+              -vsync cfr \
+              -async 1 \
+              -avoid_negative_ts make_zero \
+              -copyts \
+              -start_at_zero \
+              -max_muxing_queue_size 8192 \
+              -rtmp_live live \
+              -f flv \
+              -flvflags no_duration_filesize \
+              "rtmp://a.rtmp.youtube.com/live2/${YOUTUBE_STREAM_KEY}"
+
+            EXIT=$?
+            rm -f "$TMPFILE"
+
+            if [ $EXIT -eq 124 ]; then
+              echo " Deadline reached — saving progress"
+              save_progress $INDEX
+              exit 0
+            fi
+
+            if [ $EXIT -eq 0 ]; then
+              echo " Video finished!"
+            else
+              echo " Video failed (exit $EXIT) — skipping"
+            fi
+
+            INDEX=$(( (INDEX + 1) % TOTAL ))
+            save_progress $INDEX
+            sleep 5
+
+          done
